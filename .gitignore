@@ -1,0 +1,33 @@
+# data and captures
+data/
+dataset*/
+captures/
+frames/
+outputs/
+*.bin
+*.rom
+*.sfc
+*.smc
+*.iso
+*.cue
+*.chd
+*.npy
+*.npz
+*.mp4
+*.avi
+*.mkv
+
+# caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.cache/
+*.egg-info/
+build/
+dist/
+
+# environments and editors
+.venv/
+venv/
+.idea/
+.vscode/
