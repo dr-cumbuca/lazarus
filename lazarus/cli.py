@@ -1,4 +1,4 @@
-"""Command line interface: lazarus restore INPUT OUTPUT --pipeline plain|palette"""
+"""Command line interface: lazarus restore INPUT OUTPUT --pipeline plain|palette, or lazarus player"""
 import argparse
 import sys
 from pathlib import Path
@@ -33,10 +33,15 @@ def build_parser():
                    help="scaling filter: sharp-bilinear (integer nearest upscale, then bilinear for the residual "
                         "factor; default) or nearest")
     r.add_argument("--fps", type=float, default=None, help="frame rate of the output video (default: input frame rate or 60)")
+    sub.add_parser("player", add_help=False, help="open the interactive player (lazarus player --help)")
     return p
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv and argv[0] == "player":
+        from .player.cli import main as player_main
+        return player_main(argv[1:])
     a = build_parser().parse_args(argv)
     from .pipeline import LazarusRestorer
     src = FrameSource(a.input)

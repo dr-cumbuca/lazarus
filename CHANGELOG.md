@@ -17,3 +17,16 @@
   16:9 canvas of the exact target size with black bars.
 - Python API: output, aspect and filter arguments of LazarusRestorer and restore, plus lazarus.scale_output.
 - See docs/output_scaling.md.
+
+## 1.2.0 - 2026-12-28
+
+- New interactive desktop player (lazarus player, lazarus-player or python -m lazarus.player) built with
+  ttkbootstrap and a dark theme.
+- Opens video files, folders of frames and V4L2 capture devices; a video file can also stand in for a capture
+  device.
+- Output, side-by-side, split, difference and capture-crop views, plus a fullscreen mode that shows the restored
+  output.
+- Settings panel for the output resolution, aspect and filter, the pipeline options, region selection, capture
+  crop, playback speed, weights, device, snapshots, export, recording and performance statistics.
+- Headless benchmarks (--bench, --bench-capture) and capture device listing (--list-captures).
+- See docs/player.md.

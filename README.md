@@ -1,4 +1,4 @@
-# Lazarus 1.1
+# Lazarus 1.2
 
 Lazarus restores retro video that was captured through a cheap composite AV-to-HDMI converter.
 It takes the degraded captured frames and returns frames that are closer to the original console output, on the
@@ -30,6 +30,7 @@ pip install -e .
 ~~~
 
 Python 3.9 or newer, PyTorch, NumPy, OpenCV and Pillow are required. CUDA is used when available; CPU works too.
+The optional player also needs ttkbootstrap 2: `pip install -e ".[player]"`.
 
 ## Usage
 
@@ -107,6 +108,20 @@ canvas of the exact target size, with black bars around it:
 On an RTX 3060 the scaling stage adds only a few milliseconds per frame on the GPU (about 2-3 ms at 1080p and
 4-10 ms at 2160p); the full plain pipeline takes about 54 ms per frame at native resolution, 59-62 ms at 1080p
 and 72-77 ms at 2160p. Timings: [output scaling](docs/output_scaling.md).
+
+### Player
+
+An interactive desktop player restores a video or a live capture device while you watch:
+
+~~~bash
+lazarus player capture.mp4 --output 1080p
+lazarus player --capture
+python -m lazarus.player capture.mp4 --pipeline palette --view side-by-side
+~~~
+
+The main window holds only the picture and a single control bar (open, play or pause, seek, view, settings and
+fullscreen). Every other option lives in a collapsible settings panel. Press F or F11 for fullscreen of the
+restored output and Esc to leave it. Details: [player](docs/player.md).
 
 ## Results
 
@@ -221,7 +236,7 @@ to run on smaller hardware such as FPGAs.
 
 More details: [pipeline](docs/pipeline.md), [architecture](docs/architecture.md), [evaluation](docs/evaluation.md),
 [limitations](docs/limitations.md), [optional filter ablation](docs/post_filter_ablation.md),
-[output scaling](docs/output_scaling.md).
+[output scaling](docs/output_scaling.md), [player](docs/player.md).
 
 ## Credits
 
