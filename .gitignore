@@ -31,3 +31,6 @@ dist/
 venv/
 .idea/
 .vscode/
+
+# Rust build output
+live/target/

@@ -121,7 +121,9 @@ python -m lazarus.player capture.mp4 --pipeline palette --view side-by-side
 
 The main window holds only the picture and a single control bar (open, play or pause, seek, view, settings and
 fullscreen). Every other option lives in a collapsible settings panel. Press F or F11 for fullscreen of the
-restored output and Esc to leave it. Details: [player](docs/player.md).
+restored output and Esc to leave it. Details: [player](docs/player.md), [Rust live viewer](docs/live_rust.md).
+
+An experimental Rust viewer with GPU display, `lazarus-live`, lives in `live/`. Details: [Lazarus Live (Rust)](docs/live_rust.md).
 
 ## Results
 
