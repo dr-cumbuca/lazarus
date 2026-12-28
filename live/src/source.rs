@@ -9,7 +9,7 @@ use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -215,6 +215,10 @@ pub struct Shared {
     pub error: Mutex<Option<String>>,
     pub keep_raw: AtomicBool,
     pub paused: AtomicBool,
+    /// False while the Original view is shown: frames are kept for display but not fed to inference.
+    pub feed: AtomicBool,
+    /// Incremented when feeding resumes, so the engine resets its temporal state like a scene cut.
+    pub epoch: AtomicU32,
 }
 
 pub struct Stream {
@@ -262,6 +266,8 @@ impl Stream {
             error: Mutex::new(None),
             keep_raw: AtomicBool::new(false),
             paused: AtomicBool::new(false),
+            feed: AtomicBool::new(true),
+            epoch: AtomicU32::new(0),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let (sh, st) = (shared.clone(), stop.clone());
@@ -286,6 +292,9 @@ impl Stream {
                         g.take()
                     };
                     let Some((raw, t_cap)) = item else { continue };
+                    if !fsh.feed.load(Ordering::Relaxed) {
+                        continue;
+                    }
                     let crop = *fsh.crop.lock().unwrap();
                     let t0 = Instant::now();
                     resampler.apply(&raw.rgb, raw.width, raw.height, crop, &mut grid);
@@ -301,7 +310,10 @@ impl Stream {
                         &grid,
                         raw.id,
                         t_cap,
-                        crate::media::media_generation(generation, 0),
+                        crate::media::media_generation(
+                            generation,
+                            fsh.epoch.load(Ordering::Relaxed),
+                        ),
                         pre,
                     );
                 }
@@ -347,8 +359,10 @@ impl Stream {
                         id,
                     });
                     *sh.raw.lock().unwrap() = Some(raw.clone());
-                    *pending.0.lock().unwrap() = Some((raw, t_cap));
-                    pending.1.notify_one();
+                    if sh.feed.load(Ordering::Relaxed) {
+                        *pending.0.lock().unwrap() = Some((raw, t_cap));
+                        pending.1.notify_one();
+                    }
                     if sh.keep_raw.load(Ordering::Relaxed) {
                         wake();
                     }
@@ -368,6 +382,13 @@ impl Stream {
     }
     pub fn set_crop(&self, c: Crop) {
         *self.shared.crop.lock().unwrap() = c;
+    }
+    /// Starts or stops feeding captured frames to the inference engine.
+    pub fn set_feed(&self, on: bool) {
+        let was = self.shared.feed.swap(on, Ordering::Relaxed);
+        if on && !was {
+            self.shared.epoch.fetch_add(1, Ordering::Relaxed);
+        }
     }
     pub fn raw_for(&self, id: u64) -> Option<Arc<Raw>> {
         self.shared

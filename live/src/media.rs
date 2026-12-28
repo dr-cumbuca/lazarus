@@ -1,7 +1,7 @@
 //! Sequential playback of a video file or a folder of frames.
 
 use crate::shm::{GRID_H, GRID_W, IN_BYTES, Shm, now_ns};
-use crate::source::ffmpeg_command;
+use crate::source::{Raw, ffmpeg_command};
 use anyhow::{Context, Result, bail};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -23,6 +23,13 @@ pub struct Control {
     pub index: u64,
     pub ended: bool,
     pub error: Option<String>,
+    /// Latest decoded frame, kept for the Original view.
+    pub raw: Option<Arc<Raw>>,
+    /// False while the Original view is shown: frames are decoded for display but not fed to inference.
+    pub feed: bool,
+    /// Set when feeding resumes, so the next frame resets the engine state like a seek does.
+    pub resume: bool,
+    raw_id: u64,
 }
 
 pub struct Media {
@@ -208,6 +215,10 @@ impl Media {
             index: 0,
             ended: false,
             error: None,
+            raw: None,
+            feed: true,
+            resume: false,
+            raw_id: 0,
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let (c, st) = (ctl.clone(), stop.clone());
@@ -270,6 +281,26 @@ impl Media {
                     match frame {
                         Ok(Some(f)) => {
                             let idx = dec.pos - 1;
+                            let feed = {
+                                let mut g = c.lock().unwrap();
+                                g.raw_id += 1;
+                                g.raw = Some(Arc::new(Raw {
+                                    width: GRID_W as u32,
+                                    height: GRID_H as u32,
+                                    rgb: f.clone(),
+                                    id: g.raw_id,
+                                }));
+                                if g.feed && std::mem::take(&mut g.resume) {
+                                    epoch += 1;
+                                }
+                                g.index = idx;
+                                g.ended = false;
+                                g.feed
+                            };
+                            if !feed {
+                                wake();
+                                continue;
+                            }
                             shm.push_input(
                                 &f,
                                 idx,
@@ -277,9 +308,6 @@ impl Media {
                                 media_generation(generation, epoch),
                                 t0.elapsed().as_secs_f32() * 1000.0,
                             );
-                            let mut g = c.lock().unwrap();
-                            g.index = idx;
-                            g.ended = false;
                         }
                         Ok(None) => {
                             let mut g = c.lock().unwrap();
@@ -326,6 +354,27 @@ impl Media {
             i
         };
         self.ctl.lock().unwrap().seek = Some(i);
+    }
+
+    /// Starts or stops feeding decoded frames to the inference engine. When feeding resumes while
+    /// playback is paused, the current frame is decoded again so the processed view catches up.
+    pub fn set_feed(&self, on: bool) {
+        let mut g = self.ctl.lock().unwrap();
+        if g.feed == on {
+            return;
+        }
+        g.feed = on;
+        if on {
+            g.resume = true;
+            if !g.playing {
+                g.seek = Some(g.index);
+                g.force = true;
+            }
+        }
+    }
+
+    pub fn raw(&self) -> Option<Arc<Raw>> {
+        self.ctl.lock().unwrap().raw.clone()
     }
 
     pub fn playing(&self) -> bool {

@@ -107,6 +107,11 @@ pub struct LiveApp {
     pending: Arc<Mutex<Pending>>,
     raw_shown: Option<Arc<Raw>>,
     view: View,
+    /// View shown before Original was selected, restored by the O key.
+    prev_view: View,
+    last_view: View,
+    /// True while Original pauses inference.
+    infer_paused: bool,
     fit: Fit,
     split: f32,
     fullscreen: bool,
@@ -248,6 +253,9 @@ impl LiveApp {
             pending: Default::default(),
             raw_shown: None,
             view: args.view,
+            prev_view: View::Output,
+            last_view: args.view,
+            infer_paused: false,
             fit: args.fit,
             split: 0.5,
             fullscreen: args.fullscreen,
@@ -750,24 +758,44 @@ impl LiveApp {
                 self.started.get_or_insert_with(Instant::now);
             }
         }
-        if let Input::Live(s) = &self.input {
-            let want = self.view == View::CaptureCrop && !self.fullscreen;
-            s.shared.keep_raw.store(want, Ordering::Relaxed);
-            if want {
-                let raw = s.shared.raw.lock().unwrap().clone();
-                if let Some(r) = raw {
-                    if self.raw_shown.as_ref().is_none_or(|o| o.id != r.id) {
-                        let data = Arc::new(save::rgb_to_rgba(&r.rgb));
-                        let mut p = self.pending.lock().unwrap();
-                        p.uploads.retain(|u| u.slot != render::TEX_RAW as usize);
-                        p.uploads.push(Upload {
-                            slot: render::TEX_RAW as usize,
-                            width: r.width,
-                            height: r.height,
-                            data,
-                        });
-                        self.raw_shown = Some(r);
-                    }
+        if self.view != self.last_view {
+            if self.view == View::Original && self.last_view != View::Original {
+                self.prev_view = self.last_view;
+            }
+            self.last_view = self.view;
+        }
+        let original = self.view == View::Original;
+        // Applied on every poll so a newly started source follows the current view.
+        self.infer_paused = original;
+        {
+            match &self.input {
+                Input::Live(st) => st.set_feed(!original),
+                Input::Media(m) => m.set_feed(!original),
+                Input::None => {}
+            }
+        }
+        let want = original || (self.view == View::CaptureCrop && !self.fullscreen);
+        let raw = match &self.input {
+            Input::Live(st) => {
+                st.shared.keep_raw.store(want, Ordering::Relaxed);
+                st.shared.raw.lock().unwrap().clone()
+            }
+            Input::Media(m) if original => m.raw(),
+            _ => None,
+        };
+        if want {
+            if let Some(r) = raw {
+                if self.raw_shown.as_ref().is_none_or(|o| o.id != r.id) {
+                    let data = Arc::new(save::rgb_to_rgba(&r.rgb));
+                    let mut p = self.pending.lock().unwrap();
+                    p.uploads.retain(|u| u.slot != render::TEX_RAW as usize);
+                    p.uploads.push(Upload {
+                        slot: render::TEX_RAW as usize,
+                        width: r.width,
+                        height: r.height,
+                        data,
+                    });
+                    self.raw_shown = Some(r);
                 }
             }
         }
@@ -917,6 +945,13 @@ impl LiveApp {
         if pressed(Key::Space) {
             self.toggle_play();
         }
+        if pressed(Key::O) {
+            self.view = if self.view == View::Original {
+                self.prev_view
+            } else {
+                View::Original
+            };
+        }
         if pressed(Key::I) {
             self.overlay = !self.overlay;
         }
@@ -943,6 +978,14 @@ impl LiveApp {
             ("Engine", self.worker.kind.label().to_string()),
             ("Device", self.device_info.clone()),
         ];
+        if self.view == View::Original {
+            l.push(("View", "Original (raw source)".into()));
+            l.push(("Inference", "paused (Original)".into()));
+            if let Some(r) = &self.raw_shown {
+                l.push(("Source", format!("{}x{}", r.width, r.height)));
+            }
+            return l;
+        }
         if let Some(f) = &self.frame {
             let (w, h) = crate::scale::final_size(f);
             l.push(("Output", format!("{w}x{h}")));
@@ -1385,11 +1428,7 @@ impl LiveApp {
         let rect = ui.max_rect();
         let resp = ui.allocate_rect(rect, Sense::click_and_drag());
         let ppp = ctx.pixels_per_point();
-        let raw = if matches!(self.input, Input::Live(_)) {
-            self.raw_shown.as_ref().map(|r| (r.width, r.height))
-        } else {
-            None
-        };
+        let raw = self.raw_shown.as_ref().map(|r| (r.width, r.height));
         let scene = layout::compose(
             self.frame.as_deref(),
             &Params {
@@ -1477,7 +1516,9 @@ impl LiveApp {
                 StrokeKind::Inside,
             );
         }
-        if let (Some(d), Some(raw)) = (scene.raw, &self.raw_shown) {
+        if let (Some(d), Some(raw)) = (scene.raw, &self.raw_shown)
+            && self.view == View::CaptureCrop
+        {
             let dr = to_rect(d);
             let (kx, ky) = (
                 dr.width() / raw.width as f32,
@@ -1505,7 +1546,7 @@ impl LiveApp {
                 FG,
             );
         }
-        if self.overlay && self.frame.is_some() {
+        if self.overlay && (self.frame.is_some() || self.view == View::Original) {
             let lines: Vec<String> = self
                 .stats_lines()
                 .into_iter()
@@ -1818,7 +1859,7 @@ impl LiveApp {
             };
             if ui.add_enabled(self.frame.is_some(), b).clicked() {
                 self.selecting = !self.selecting;
-                if self.selecting && self.view == View::CaptureCrop {
+                if self.selecting && matches!(self.view, View::CaptureCrop | View::Original) {
                     self.view = View::Output;
                 }
             }
@@ -2138,6 +2179,7 @@ impl LiveApp {
                     ("Double click", "fullscreen"),
                     ("Esc", "leave fullscreen or close"),
                     ("V", "next view"),
+                    ("O", "Original (raw source) on or off"),
                     ("S", "settings"),
                     ("I", "statistics overlay"),
                     ("Ctrl+O", "open video"),

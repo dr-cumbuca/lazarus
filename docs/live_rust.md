@@ -109,9 +109,28 @@ default.
 | Source | capture device and mode, start, stop, refresh, simulated capture; active area crop; playback speed, loop, frame stepping |
 | Tools | inference engine, compute device, weights; snapshot and recording; performance statistics; shortcuts |
 
-Views: Output, Side by side, Split (drag the divider), Difference and Capture crop.
+Views: Output, Side by side, Split (drag the divider), Difference, Capture crop and Original.
 
-Fullscreen shows only the restored output. Placement controls its size: Auto, Fit to screen, Actual pixels or
+### Original view
+
+Original shows the raw source frame with no processing at all: no model inference, no temporal sum, no
+palette and no pipeline upscale. For a capture device or a simulated capture it is the frame as delivered by
+the source, before the crop. For a video file or a folder of frames it is the decoded 512x240 frame that
+would be fed to the model.
+
+- While Original is shown, inference is paused: captured or decoded frames are not fed to the engine. When
+  another view is selected, inference resumes and the engine resets its temporal state as it does at a scene
+  cut. A paused video is processed again at its current frame so the restored view catches up.
+- Fullscreen keeps Original when it is selected. The other views still show the restored output in
+  fullscreen.
+- Original is always scaled with nearest-neighbor filtering and follows the Placement option: Auto, Fit to
+  screen, Actual pixels or Integer scale. Actual pixels and Integer scale are whole multiples of the source,
+  so they are pixel-exact. A 512x240 frame is shown with the picture aspect, as in Capture crop.
+- Press O to switch between Original and the previously selected view, in the window or in fullscreen.
+  Original is also listed in the View selector and saved with the other settings.
+- The statistics overlay (I) reports "Inference paused (Original)" while the view is active.
+
+Fullscreen shows only the restored output, unless the Original view is selected. Placement controls its size: Auto, Fit to screen, Actual pixels or
 Integer scale. Integer scale also applies in the window for the native output.
 
 Region: press Select and drag over the picture, or drag on the input panel of Side by side or Difference. Only
@@ -127,6 +146,7 @@ at the selected resolution, together with the input, a side-by-side image and a 
 | F, F11, double click | fullscreen |
 | Esc | leave fullscreen, cancel a selection or close the settings |
 | V | next view |
+| O | Original (raw source) on or off |
 | S | settings |
 | I | statistics overlay |
 | Ctrl+O | open a video |

@@ -14,15 +14,17 @@ pub enum View {
     Split,
     Difference,
     CaptureCrop,
+    Original,
 }
 
 impl View {
-    pub const ALL: [View; 5] = [
+    pub const ALL: [View; 6] = [
         View::Output,
         View::SideBySide,
         View::Split,
         View::Difference,
         View::CaptureCrop,
+        View::Original,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -31,6 +33,7 @@ impl View {
             View::Split => "Split",
             View::Difference => "Difference",
             View::CaptureCrop => "Capture crop",
+            View::Original => "Original",
         }
     }
 }
@@ -173,6 +176,32 @@ pub struct Params {
     pub aspect: usize,
 }
 
+/// Picture size of a raw source frame in square pixels. A frame already on the working grid has
+/// doubled columns, so it is shown with the picture aspect.
+pub fn raw_picture_size(rw: u32, rh: u32, aspect: usize) -> (f32, f32) {
+    let w = if (rw, rh) == (512, 240) {
+        (rh as f32 * ratio(aspect) * 224.0 / 240.0).round()
+    } else {
+        rw as f32
+    };
+    (w, rh as f32)
+}
+
+/// Size of the Original view for the placement option. Actual pixels and Integer scale are whole
+/// multiples of the picture height, so the nearest-neighbor sampling stays pixel-exact.
+pub fn raw_scaled_size(bw: f32, bh: f32, fit_mode: Fit, vw: f32, vh: f32) -> (f32, f32) {
+    let k = (vw / bw).min(vh / bh);
+    match fit_mode {
+        Fit::Actual => (bw, bh),
+        Fit::Auto if k >= 1.0 => (bw, bh),
+        Fit::Integer if k >= 1.0 => {
+            let k = k.floor();
+            ((bw * k).round(), bh * k)
+        }
+        _ => fit(bw, bh, vw, vh),
+    }
+}
+
 fn item(dst: R, clip: R, src: R, tex: u32, filter: u32, step: u32) -> Item {
     Item {
         dst: dst.arr(),
@@ -186,7 +215,28 @@ fn item(dst: R, clip: R, src: R, tex: u32, filter: u32, step: u32) -> Item {
 pub fn compose(frame: Option<&Output>, p: &Params) -> Scene {
     let mut s = Scene::default();
     let screen = R::new(0.0, 0.0, p.vw, p.vh);
-    let mut view = if p.fullscreen { View::Output } else { p.view };
+    // Fullscreen shows the restored output, except in Original, which always shows the raw source.
+    let mut view = if p.fullscreen && p.view != View::Original {
+        View::Output
+    } else {
+        p.view
+    };
+    if view == View::Original {
+        if let Some((rw, rh)) = p.raw {
+            let (bw, bh) = raw_picture_size(rw, rh, p.aspect);
+            let (w, h) = raw_scaled_size(bw, bh, p.fit, p.vw, p.vh);
+            let d = R::centered(w, h, p.vw, p.vh);
+            s.items.push(item(
+                d,
+                d.intersect(screen),
+                R::new(0.0, 0.0, rw as f32, rh as f32),
+                TEX_RAW,
+                0,
+                1,
+            ));
+        }
+        return s;
+    }
     if view == View::CaptureCrop {
         if let Some((rw, rh)) = p.raw {
             // A frame already on the working grid has doubled columns; show it with the picture aspect.
@@ -303,6 +353,8 @@ pub fn compose(frame: Option<&Output>, p: &Params) -> Scene {
                 s.labels.push((pn[2].x, pn[2].y, "Difference x4"));
             }
         }
+        // Original returns before this match.
+        View::Original => {}
         View::Split => {
             let d = pn[0];
             let cut = (d.w * p.split.clamp(0.0, 1.0)).round();
@@ -344,5 +396,60 @@ mod tests {
         let (u, v) = screen_to_grid(110.0, 170.0, p);
         let (x, y) = grid_to_screen(u, v, p);
         assert!((x - 110.0).abs() < 1e-3 && (y - 170.0).abs() < 1e-3);
+    }
+
+    fn params(view: View, fit: Fit, fullscreen: bool, raw: (u32, u32)) -> Params {
+        Params {
+            view,
+            fit,
+            fullscreen,
+            split: 0.5,
+            vw: 1920.0,
+            vh: 1080.0,
+            gap: 6.0,
+            raw: Some(raw),
+            aspect: 0,
+        }
+    }
+
+    #[test]
+    fn original_is_kept_in_fullscreen() {
+        let s = compose(None, &params(View::Original, Fit::Fit, true, (1280, 720)));
+        assert_eq!(s.items.len(), 1);
+        let it = &s.items[0];
+        assert_eq!(it.flags[0], TEX_RAW);
+        assert_eq!(it.flags[1], 0, "nearest filtering");
+        // 1280x720 fitted into 1920x1080 is 1.5x.
+        assert_eq!(it.dst, [0.0, 0.0, 1920.0, 1080.0]);
+        // Other views still fall back to the output in fullscreen.
+        let s = compose(
+            None,
+            &params(View::CaptureCrop, Fit::Fit, true, (1280, 720)),
+        );
+        assert!(s.items.is_empty());
+    }
+
+    #[test]
+    fn original_integer_scale_is_pixel_exact() {
+        let s = compose(
+            None,
+            &params(View::Original, Fit::Integer, true, (1280, 720)),
+        );
+        assert_eq!(s.items[0].dst, [320.0, 180.0, 1280.0, 720.0]);
+        let mut p = params(View::Original, Fit::Integer, false, (640, 480));
+        p.vw = 2000.0;
+        p.vh = 1500.0;
+        let s = compose(None, &p);
+        assert_eq!(s.items[0].dst, [40.0, 30.0, 1920.0, 1440.0]);
+        // A 512x240 working-grid frame keeps the 4:3 picture aspect: 299x240 at 1x.
+        assert_eq!(raw_picture_size(512, 240, 0), (299.0, 240.0));
+        assert_eq!(raw_picture_size(512, 240, 1), (256.0, 240.0));
+        let s = compose(
+            None,
+            &params(View::Original, Fit::Integer, true, (512, 240)),
+        );
+        assert_eq!(s.items[0].dst, [362.0, 60.0, 1196.0, 960.0]);
+        let s = compose(None, &params(View::Original, Fit::Actual, true, (512, 240)));
+        assert_eq!(s.items[0].dst[2..], [299.0, 240.0]);
     }
 }
