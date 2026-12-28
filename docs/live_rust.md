@@ -35,6 +35,12 @@ UI thread (egui + wgpu)          ->  texture upload and GPU composition
 - The aligned logit sum and the palette snap run as small ONNX graphs (`live/graphs/`) embedded in the binary,
   so the logits stay on the GPU. Scene cuts, palette estimation, level grids and the optional post filter run on
   the CPU.
+- **Temporal sum.** Off by default, so each frame is restored on its own. The aligned logit sum keeps every
+  earlier frame of a scene with full weight, and in live play that leaves ghost trails behind moving sprites and
+  stale blocks in the background. Settings > Image > Temporal sum, or `--temporal`, turns it back on for still
+  scenes. Like the other panel options, the checkbox takes effect when Apply is pressed. The choice is
+  saved in settings.json; settings saved by earlier versions are migrated once to temporal sum off. The Python
+  fallback follows the same setting.
 - ONNX Runtime uses the CUDA execution provider with TF32 disabled, and the CPU when CUDA is not available.
 - In live use the scene palette is estimated from the frames seen so far in the current scene, as in the Python
   player.
@@ -51,7 +57,7 @@ python -m lazarus.export_onnx --helpers live/graphs
 
 ### Agreement with PyTorch
 
-Compared with the PyTorch pipeline in full FP32 (no autocast, no TF32):
+Compared with the PyTorch pipeline in full FP32 (no autocast, no TF32) and with the temporal sum on:
 
 | check | result |
 |---|---|
@@ -112,7 +118,7 @@ still act at once.
 
 | tab | contents |
 |---|---|
-| Image | resolution, aspect, filter, placement; model, pipeline, scene mode, window, level grid, post filter, resampling; region |
+| Image | resolution, aspect, filter, placement; model, pipeline, scene mode, window, level grid, temporal sum, post filter, resampling; region |
 | Source | capture device and mode, start, stop, refresh, simulated capture; active area crop; playback speed, loop, frame stepping |
 | Tools | inference engine, compute device, model; snapshot and recording; performance statistics; shortcuts |
 

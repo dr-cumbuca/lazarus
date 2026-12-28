@@ -19,6 +19,7 @@ pub fn run(args: &Args, repo: &Path, python: &str) -> Result<()> {
         window: args.window,
         grid: args.grid.clone(),
         post_filter: args.post_filter,
+        temporal: args.temporal,
         weights: args.weights.as_ref().map(|p| p.display().to_string()),
         device: args.device.clone(),
         ..Default::default()

@@ -72,6 +72,9 @@ pub struct Args {
     pub grid: String,
     #[arg(long)]
     pub post_filter: bool,
+    /// Sum logits across frames with motion alignment (off by default; can ghost moving sprites).
+    #[arg(long)]
+    pub temporal: bool,
     #[arg(long, default_value = "native", value_parser = worker::OUTPUTS)]
     pub output: String,
     #[arg(long, default_value = "4:3", value_parser = worker::ASPECTS)]
@@ -179,7 +182,13 @@ fn main() -> anyhow::Result<()> {
         args.no_config = true;
         config::Saved::default()
     } else {
-        let saved = config::load();
+        let mut saved = config::load();
+        if config::migrate(&mut saved)
+            && config::path().is_file()
+            && let Err(e) = config::save(&saved)
+        {
+            eprintln!("[lazarus-live] cannot update saved settings: {e}");
+        }
         config::apply(&mut args, &saved, &|id| {
             matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine)
         });

@@ -109,6 +109,7 @@ impl Draft {
         f!(settings.window);
         f!(settings.grid);
         f!(settings.post_filter);
+        f!(settings.temporal);
         f!(settings.weights);
         f!(settings.device);
         f!(settings.output);
@@ -258,6 +259,7 @@ impl LiveApp {
             window: args.window,
             grid: args.grid.clone(),
             post_filter: args.post_filter,
+            temporal: args.temporal,
             weights: weights_arg,
             device: args.device.clone(),
             output: args.output.clone(),
@@ -471,6 +473,7 @@ impl LiveApp {
             stats: self.overlay,
             resample: Some(self.resample),
             size: self.win_size.or(self.saved.size),
+            version: config::VERSION,
             ..self.saved.clone()
         };
         if let Input::Live(_) = &self.input
@@ -2017,6 +2020,10 @@ impl LiveApp {
             &mut self.draft.settings.grid,
             &[("round", "Round"), ("bits", "Bits"), ("auto", "Auto")],
         );
+        ui.checkbox(&mut self.draft.settings.temporal, "Temporal sum")
+            .on_hover_text(
+                "Combines aligned frames of a scene. Smooths still scenes but can ghost moving sprites. Off by default.",
+            );
         ui.checkbox(&mut self.draft.settings.post_filter, "Post filter");
         ui.checkbox(
             &mut self.draft.resample,

@@ -50,8 +50,22 @@ def test_stream_matches_batch_plain():
     rng = np.random.default_rng(0)
     base = rng.integers(0, 255, (240, 512, 3), dtype=np.uint8)
     frames = [np.roll(base, 2 * i, axis=1) for i in range(3)]
-    eng = W.StreamEngine(W.Settings())
+    eng = W.StreamEngine(W.Settings(temporal=True))
     live = [eng.push(f)[1] for f in frames]
     ref = LazarusRestorer(pipeline="plain").restore_frames(frames)
+    for a, b in zip(live, ref):
+        assert (a != b).mean() < 0.01
+
+
+def test_stream_is_per_frame_by_default():
+    from lazarus.pipeline import LazarusRestorer
+    rng = np.random.default_rng(1)
+    base = rng.integers(0, 255, (240, 512, 3), dtype=np.uint8)
+    moved = base.copy()
+    moved[100:120, 100:140] = 255
+    frames = [base, moved]
+    eng = W.StreamEngine(W.Settings())
+    live = [eng.push(f)[1] for f in frames]
+    ref = LazarusRestorer(pipeline="plain").restore_frames(frames, cuts=[True, True])
     for a, b in zip(live, ref):
         assert (a != b).mean() < 0.01

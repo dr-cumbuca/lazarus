@@ -28,6 +28,9 @@ CUDA 13 and cuDNN 9 from the given Python environment, or from folders passed as
 ./target/release/lazarus-live --help
 ~~~
 
+Each frame is restored on its own by default. `--temporal` or Settings > Image > Temporal sum enables the
+aligned logit sum, which suits still scenes but can ghost moving sprites.
+
 The Rust engine is the default. `--engine python` or Settings > Tools > Engine selects the Python worker, which
 needs `LAZARUS_PYTHON` to point at an interpreter with the Lazarus dependencies.
 

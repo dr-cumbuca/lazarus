@@ -581,7 +581,15 @@ impl Engine {
             self.window_hists.clear();
             self.hist_done = false;
         }
+        let toggled = s.temporal != self.settings.temporal && !rebuilt;
         self.settings = s;
+        if toggled && let Some(f) = self.prev.as_ref() {
+            // Restart from the current frame so a paused picture updates and no stale sum carries over.
+            self.backend.step(f, true)?;
+            self.scene_hist = None;
+            self.window_hists.clear();
+            self.hist_done = false;
+        }
         Ok(rebuilt)
     }
 
@@ -597,7 +605,8 @@ impl Engine {
         }
         self.prev = Some(frame);
         let t1 = Instant::now();
-        self.backend.step(self.prev.as_ref().unwrap(), cut)?;
+        let fresh = cut || !self.settings.temporal;
+        self.backend.step(self.prev.as_ref().unwrap(), fresh)?;
         let t2 = Instant::now();
         self.hist_done = false;
         let out = self.decode()?;
@@ -653,7 +662,7 @@ impl Engine {
     }
 }
 
-/// Offline restoration of a whole sequence, matching LazarusRestorer.restore_stream.
+/// Offline restoration of a whole sequence, matching LazarusRestorer.restore_stream when temporal is on.
 pub fn restore_sequence(
     b: &mut Backend,
     frames: &[u8],
@@ -702,7 +711,7 @@ pub fn restore_sequence(
                 Some(c) => c[i],
                 None => P::frame_difference(fr(i - 1), fr(i)) > P::CUT_THRESHOLD,
             };
-        b.step(fr(i), cut)?;
+        b.step(fr(i), cut || !s.temporal)?;
         if s.pipeline == "plain" {
             out.extend(P::to_rgb(b.levels(), bits, s.post_filter));
         } else if s.scene_mode == "scene" {

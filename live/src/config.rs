@@ -20,6 +20,22 @@ pub struct Saved {
     pub mode: Option<String>,
     pub crop: Option<[f64; 4]>,
     pub size: Option<(u32, u32)>,
+    /// Settings format version. Files written before the temporal sum became optional have no version.
+    pub version: u32,
+}
+
+/// Current settings format. Version 1 turned the temporal sum off by default.
+pub const VERSION: u32 = 1;
+
+/// Migrates settings saved by older versions. Returns true when something changed.
+pub fn migrate(saved: &mut Saved) -> bool {
+    if saved.version >= VERSION {
+        return false;
+    }
+    // Older versions always summed logits over the scene, which ghosts moving sprites.
+    saved.settings.temporal = false;
+    saved.version = VERSION;
+    true
 }
 
 pub fn path() -> PathBuf {
@@ -80,6 +96,9 @@ pub fn apply(args: &mut Args, saved: &Saved, given: &dyn Fn(&str) -> bool) {
     }
     if !given("post_filter") {
         args.post_filter = s.post_filter;
+    }
+    if !given("temporal") {
+        args.temporal = s.temporal;
     }
     if !given("weights") {
         args.weights = s
@@ -154,6 +173,34 @@ mod tests {
         assert_eq!(a.output, "1080p");
         assert_eq!(a.pipeline, "plain");
         assert_eq!(a.engine, EngineKind::Python);
+    }
+
+    #[test]
+    fn temporal_sum_is_off_unless_saved() {
+        let saved: Saved = serde_json::from_str(r#"{"settings":{"pipeline":"plain"}}"#).unwrap();
+        let mut a = Args::parse_from(["lazarus-live"]);
+        apply(&mut a, &saved, &|_| false);
+        assert!(!a.temporal);
+        let mut saved = Saved::default();
+        saved.settings.temporal = true;
+        apply(&mut a, &saved, &|_| false);
+        assert!(a.temporal);
+    }
+
+    #[test]
+    fn old_saved_settings_turn_the_temporal_sum_off() {
+        let mut saved: Saved =
+            serde_json::from_str(r#"{"settings":{"pipeline":"plain","temporal":true}}"#).unwrap();
+        assert!(migrate(&mut saved));
+        assert!(!saved.settings.temporal);
+        assert_eq!(saved.version, VERSION);
+        saved.settings.temporal = true;
+        assert!(!migrate(&mut saved));
+        assert!(saved.settings.temporal);
+        let mut a = Args::parse_from(["lazarus-live"]);
+        let old: Saved = serde_json::from_str(r#"{"settings":{"pipeline":"plain"}}"#).unwrap();
+        apply(&mut a, &old, &|_| false);
+        assert!(!a.temporal);
     }
 
     #[test]

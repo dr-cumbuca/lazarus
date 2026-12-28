@@ -24,4 +24,6 @@ captured frames (240x512 RGB), temporal order
 
 The aligned logit sum is reset at the start of each detected scene.
 
+The Rust live viewer leaves the aligned logit sum off by default (see [live_rust](live_rust.md)).
+
 The output scaling stage is described in [output scaling](output_scaling.md).

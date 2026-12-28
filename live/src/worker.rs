@@ -26,6 +26,8 @@ pub struct Settings {
     pub window: u32,
     pub grid: String,
     pub post_filter: bool,
+    /// Aligned logit sum across frames. Off by default: it ghosts moving sprites in live play.
+    pub temporal: bool,
     pub weights: Option<String>,
     pub device: Option<String>,
     pub output: String,
@@ -42,6 +44,7 @@ impl Default for Settings {
             window: 3,
             grid: "round".into(),
             post_filter: false,
+            temporal: false,
             weights: None,
             device: None,
             output: "native".into(),

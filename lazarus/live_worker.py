@@ -5,7 +5,8 @@ JSON lines on stdin; events are JSON lines on the original stdout. The worker al
 frame, so stale frames are dropped and the viewer never waits for inference.
 
 LazarusRestorer.restore_stream works on a whole list of frames. The worker feeds frames one at a time and keeps
-the aligned logit sum and the palette histograms between frames, using the same building blocks.
+the optional aligned logit sum and the palette histograms between frames, using the same building blocks.
+The aligned logit sum is off by default because it ghosts moving sprites in live play.
 
 The worker returns the restored frame on the 240x512 working grid. The viewer applies the output scaling
 (output, aspect, filter) on the GPU, so no large scaled canvas crosses the process boundary.
@@ -53,6 +54,7 @@ class Settings:
     window: int = 3
     grid: str = "round"
     post_filter: bool = False
+    temporal: bool = False
     weights: str = None
     device: str = None
     output: str = "native"
@@ -70,8 +72,9 @@ class Settings:
                 clean[k] = None
         if "window" in clean:
             clean["window"] = max(1, min(64, int(clean["window"])))
-        if "post_filter" in clean:
-            clean["post_filter"] = bool(clean["post_filter"])
+        for k in ("post_filter", "temporal"):
+            if k in clean:
+                clean[k] = bool(clean[k])
         s = replace(self, **clean)
         for name, allowed in (("pipeline", ("plain", "palette")), ("scene_mode", ("scene", "window")),
                               ("grid", ("round", "bits", "auto")), ("output", OUTPUTS), ("aspect", ASPECTS),
@@ -136,6 +139,7 @@ class StreamEngine:
 
     def configure(self, s):
         old = self.settings
+        current = self.prev
         s = self._resolved(s)
         rebuilt = (s.weights, s.device) != (old.weights, old.device)
         if rebuilt:
@@ -152,6 +156,10 @@ class StreamEngine:
             self.window_hists.clear()
             self.hist_done = False
         self.settings = s
+        if s.temporal != old.temporal and not rebuilt and current is not None:
+            # Restart from the current frame so a paused picture updates and no stale sum carries over.
+            self.reset()
+            self.push(current)
         return rebuilt
 
     def _sync(self):
@@ -172,6 +180,8 @@ class StreamEngine:
             self.prev = frame
             t1 = time.perf_counter()
             lg, xp = next(r.frame_logits([frame]))
+            if not self.settings.temporal:
+                self.acc.reset()
             s = self.acc.step(lg, xp)[0].clone()
             self._sync()
             t2 = time.perf_counter()
