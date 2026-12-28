@@ -1,6 +1,7 @@
 //! The lazarus-live window.
 
 use crate::Args;
+use crate::config::{self, Saved};
 use crate::crop::{self, Crop};
 use crate::layout::{self, Fit, Params, R, Scene, View};
 use crate::media::{self, Media};
@@ -10,7 +11,7 @@ use crate::shm::{GRID_H, GRID_W, Output, now_ns};
 use crate::source::{Rate, Raw, SourceSpec, Stream};
 use crate::theme::*;
 use crate::v4l2::{self, Device, Mode};
-use crate::worker::{ASPECTS, FILTERS, OUTPUTS, Settings, Worker};
+use crate::worker::{ASPECTS, EngineKind, FILTERS, OUTPUTS, Settings, Worker};
 use eframe::egui::{
     self, Align, Color32, FontId, Key, Layout, Modifiers, Pos2, Rect, RichText, Sense, Stroke,
     StrokeKind, Ui, Vec2, pos2, vec2,
@@ -87,7 +88,10 @@ enum Input {
 pub struct LiveApp {
     args: Args,
     repo: PathBuf,
+    python: String,
     worker: Worker,
+    saved: Saved,
+    win_size: Option<(u32, u32)>,
     wake: Arc<dyn Fn() + Send + Sync>,
     settings: Settings,
     sent: Settings,
@@ -166,6 +170,7 @@ impl LiveApp {
         args: Args,
         repo: PathBuf,
         python: String,
+        saved: Saved,
     ) -> anyhow::Result<Self> {
         let rs = cc
             .wgpu_render_state
@@ -178,7 +183,8 @@ impl LiveApp {
         crate::theme::apply(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx.request_repaint());
-        let mut worker = Worker::start(&repo, &python, wake.clone())?;
+        let shm = Arc::new(crate::shm::Shm::create()?);
+        let mut worker = Worker::start(args.engine, &repo, &python, shm, wake.clone())?;
         let region = args.region.as_ref().map(|r| [r[0], r[1], r[2], r[3]]);
         let weights_arg = args
             .weights
@@ -203,7 +209,10 @@ impl LiveApp {
             .flatten()
             .flatten()
             .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e == "pt"))
+            .filter(|p| {
+                p.extension()
+                    .is_some_and(|e| e == "pt" || (e == "onnx" && !p.with_extension("pt").exists()))
+            })
             .collect();
         weights.sort();
         let (jobs_tx, jobs_rx) = channel();
@@ -219,7 +228,11 @@ impl LiveApp {
             .unwrap_or_else(|| crop::default_crop(1280, 720));
         let mut app = LiveApp {
             repo,
+            python,
             worker,
+            resample: saved.resample.unwrap_or(true),
+            saved,
+            win_size: None,
             wake,
             sent: settings.clone(),
             settings,
@@ -245,7 +258,6 @@ impl LiveApp {
             region_on: true,
             selecting: false,
             drag: None,
-            resample: true,
             captures: Vec::new(),
             cap_idx: 0,
             cap_mode: String::new(),
@@ -275,7 +287,16 @@ impl LiveApp {
         let cap = app.args.capture.clone();
         app.refresh_captures(cap.as_deref());
         if let Some(m) = app.args.mode.clone() {
-            app.cap_mode = m;
+            let known = app.saved.mode.as_deref() != Some(m.as_str())
+                || app
+                    .captures
+                    .get(app.cap_idx)
+                    .is_some_and(|d| d.modes.iter().any(|x| x.label() == m));
+            if known {
+                app.cap_mode = m;
+            } else if app.saved.crop.is_some() {
+                app.args.crop = None;
+            }
         }
         if let Some(p) = app.args.path.clone() {
             app.open_media(&p);
@@ -289,6 +310,91 @@ impl LiveApp {
             app.start_capture();
         }
         Ok(app)
+    }
+
+    fn switch_engine(&mut self, kind: EngineKind) {
+        if kind == self.worker.kind {
+            return;
+        }
+        self.stop_recording();
+        let shm = self.worker.shm.clone();
+        // Stop the old engine before the new one reads from the same ring.
+        self.worker.shutdown();
+        let next = Worker::start(
+            kind,
+            &self.repo,
+            &self.python,
+            shm.clone(),
+            self.wake.clone(),
+        )
+        .or_else(|e| {
+            self.notify(e.to_string(), true);
+            Worker::start(
+                EngineKind::Rust,
+                &self.repo,
+                &self.python,
+                shm,
+                self.wake.clone(),
+            )
+        });
+        match next {
+            Ok(w) => self.worker = w,
+            Err(e) => {
+                self.dead = true;
+                return self.notify(e.to_string(), true);
+            }
+        }
+        if self.worker.kind == EngineKind::Python
+            && let Some(w) = self.settings.weights.clone()
+            && w.ends_with(".onnx")
+        {
+            let pt = Path::new(&w).with_extension("pt");
+            self.settings.weights = pt.is_file().then(|| pt.display().to_string());
+        }
+        self.ready = false;
+        self.dead = false;
+        self.status = "Loading model...".into();
+        self.stats = Stats::default();
+        self.sent = self.settings.clone();
+        self.worker.configure(&self.settings);
+        if let Input::Media(m) = &self.input {
+            let mut c = m.ctl.lock().unwrap();
+            c.seek = Some(c.index);
+            c.force = true;
+        }
+    }
+
+    fn save_config(&mut self) {
+        if self.args.no_config {
+            return;
+        }
+        let mut settings = self.settings.clone();
+        settings.region = None;
+        // The default device is detected again on every launch.
+        if settings.device.as_deref() == Some("cuda:0") {
+            settings.device = None;
+        }
+        let mut s = Saved {
+            settings,
+            engine: Some(self.worker.kind),
+            view: config::name_of(&self.view),
+            fit: config::name_of(&self.fit),
+            stats: self.overlay,
+            resample: Some(self.resample),
+            size: self.win_size.or(self.saved.size),
+            ..self.saved.clone()
+        };
+        if let Input::Live(_) = &self.input
+            && let Some(d) = self.captures.get(self.cap_idx)
+            && d.path.starts_with("/dev/video")
+        {
+            s.capture = Some(d.path.clone());
+            s.mode = Some(self.cap_mode.clone());
+            s.crop = Some(self.crop);
+        }
+        if let Err(e) = config::save(&s) {
+            eprintln!("[lazarus-live] cannot save settings: {e}");
+        }
     }
 
     fn notify(&mut self, text: impl Into<String>, error: bool) {
@@ -446,7 +552,7 @@ impl LiveApp {
                 _ => d
                     .set_title("Load weights")
                     .set_directory(wdir)
-                    .add_filter("Weights", &["pt", "pth"])
+                    .add_filter("Weights", &["pt", "pth", "onnx"])
                     .pick_file()
                     .map(Job::Weights),
             };
@@ -833,7 +939,10 @@ impl LiveApp {
 
     fn stats_lines(&self) -> Vec<(&'static str, String)> {
         let s = &self.stats;
-        let mut l = vec![("Device", self.device_info.clone())];
+        let mut l = vec![
+            ("Engine", self.worker.kind.label().to_string()),
+            ("Device", self.device_info.clone()),
+        ];
         if let Some(f) = &self.frame {
             let (w, h) = crate::scale::final_size(f);
             l.push(("Output", format!("{w}x{h}")));
@@ -916,7 +1025,7 @@ impl LiveApp {
                 println!(
                     "BENCH {}",
                     json!({
-                        "renderer": self.adapter, "device": self.device_info, "output": self.settings.output, "view": self.view.label(),
+                        "renderer": self.adapter, "engine": self.worker.kind.label(), "device": self.device_info, "output": self.settings.output, "view": self.view.label(),
                         "capture_fps": cap, "processed_fps": s.rate.fps(), "samples": s.latency.0.len(),
                         "latency_ms": s.latency.mean(), "latency_p95": s.latency.p95(), "worker_latency_ms": s.worker_latency.mean(),
                         "inference_ms": s.inf.mean(), "pre_ms": s.pre.mean(), "post_ms": s.post.mean(),
@@ -976,6 +1085,11 @@ impl eframe::App for LiveApp {
         if up > 0.0 {
             self.stats.upload.add(up);
         }
+        if !self.fullscreen
+            && let Some(r) = ctx.input(|i| i.viewport().inner_rect)
+        {
+            self.win_size = Some((r.width().round() as u32, r.height().round() as u32));
+        }
         self.poll();
         self.automation(ctx);
     }
@@ -1026,6 +1140,7 @@ impl eframe::App for LiveApp {
     }
 
     fn on_exit(&mut self) {
+        self.save_config();
         *self.worker.tap.lock().unwrap() = None;
         if let Some(r) = self.recorder.take().and_then(|s| s.lock().unwrap().take()) {
             let _ = r.finish();
@@ -1900,6 +2015,19 @@ impl LiveApp {
 
     fn tab_tools(&mut self, ui: &mut Ui) {
         section(ui, "Model");
+        let mut kind = self.worker.kind;
+        row(ui, "Engine", |ui| {
+            egui::ComboBox::from_id_salt("engine")
+                .selected_text(kind.label())
+                .width(FIELD_W)
+                .truncate()
+                .show_ui(ui, |ui| {
+                    for k in [EngineKind::Rust, EngineKind::Python] {
+                        ui.selectable_value(&mut kind, k, k.label());
+                    }
+                });
+        });
+        self.switch_engine(kind);
         let mut dev = self.settings.device.clone().unwrap_or_default();
         let shown = self
             .devices

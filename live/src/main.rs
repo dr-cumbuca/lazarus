@@ -1,9 +1,13 @@
 //! lazarus-live: GPU-accelerated viewer for Lazarus video restoration.
 
 mod app;
+mod config;
 mod crop;
+mod engine;
 mod layout;
 mod media;
+mod offline;
+mod pipeline;
 mod render;
 mod save;
 mod scale;
@@ -104,7 +108,13 @@ pub struct Args {
     /// Lazarus repository containing lazarus/live_worker.py (or LAZARUS_REPO).
     #[arg(long)]
     pub repo: Option<PathBuf>,
-    /// Python interpreter for the inference worker (or LAZARUS_PYTHON).
+    /// Inference engine: the built-in Rust engine or the Python worker.
+    #[arg(long, value_enum, default_value = "rust")]
+    pub engine: worker::EngineKind,
+    /// Start from the default settings and do not save them.
+    #[arg(long)]
+    pub no_config: bool,
+    /// Python interpreter for the fallback worker and for exporting new weights (or LAZARUS_PYTHON).
     #[arg(long)]
     pub python: Option<String>,
     /// Window size WxH.
@@ -118,13 +128,26 @@ pub struct Args {
     pub bench: bool,
     #[arg(long, default_value_t = 8.0)]
     pub seconds: f64,
+    /// Restore a raw file of 240x512 RGB frames offline with the Rust engine (needs --restore-out).
+    #[arg(long, hide = true)]
+    pub restore_raw: Option<PathBuf>,
+    #[arg(long, hide = true)]
+    pub restore_out: Option<PathBuf>,
+    #[arg(long, hide = true)]
+    pub restore_cuts: Option<PathBuf>,
+    #[arg(long, hide = true)]
+    pub restore_logits: bool,
+    #[arg(long, hide = true)]
+    pub restore_live: bool,
     /// Disable vsync (benchmarking).
     #[arg(long)]
     pub no_vsync: bool,
 }
 
 fn main() -> anyhow::Result<()> {
-    let args = Args::parse();
+    use clap::{CommandFactory, FromArgMatches};
+    let matches = Args::command().get_matches();
+    let mut args = Args::from_arg_matches(&matches)?;
     if args.list_captures {
         use std::io::Write;
         let mut text = String::new();
@@ -149,6 +172,19 @@ fn main() -> anyhow::Result<()> {
     }
     let repo = worker::find_repo(args.repo.as_deref())?;
     let python = worker::find_python(args.python.as_deref());
+    if args.restore_raw.is_some() {
+        return offline::run(&args, &repo, &python);
+    }
+    let saved = if args.no_config || args.bench || args.screenshot.is_some() {
+        args.no_config = true;
+        config::Saved::default()
+    } else {
+        let saved = config::load();
+        config::apply(&mut args, &saved, &|id| {
+            matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine)
+        });
+        saved
+    };
     let mut wgpu_options = eframe::WgpuConfiguration::default();
     wgpu_options.surface = eframe::SurfaceConfig::LOW_LATENCY;
     if args.no_vsync {
@@ -169,7 +205,7 @@ fn main() -> anyhow::Result<()> {
     eframe::run_native(
         "Lazarus Live",
         options,
-        Box::new(move |cc| Ok(Box::new(app::LiveApp::new(cc, args, repo, python)?))),
+        Box::new(move |cc| Ok(Box::new(app::LiveApp::new(cc, args, repo, python, saved)?))),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))
 }

@@ -1,15 +1,15 @@
 # Lazarus Live (Rust)
 
 `lazarus-live` is a desktop viewer for Lazarus restoration built in Rust with egui and wgpu. The source is in
-the `live/` crate. This is the first phase of the Rust port: capture, interface and display run in Rust, and
-inference still runs in a Python worker process.
+the `live/` crate. Capture, inference and display all run inside the Rust process; the Python inference worker
+remains available as a fallback.
 
 ## Architecture
 
 ~~~text
 capture thread (V4L2 or ffmpeg)  ->  newest raw frame
-feeder thread                    ->  crop to 512x240  ->  shared-memory input ring
-Python worker                    ->  restoration      ->  shared-memory output ring
+feeder thread                    ->  crop to 512x240  ->  input ring
+inference thread (ONNX Runtime)  ->  restoration      ->  output ring
 receiver thread                  ->  newest result    ->  wakes the UI
 UI thread (egui + wgpu)          ->  texture upload and GPU composition
 ~~~
@@ -19,38 +19,83 @@ UI thread (egui + wgpu)          ->  texture upload and GPU composition
   ffmpeg pipe.
 - **Crop.** The active 256x224 area is resampled by area onto the 512x240 working grid, using the same
   calibration and geometry as the Python player.
-- **Inference worker.** `lazarus/live_worker.py` is started by the viewer. It keeps the aligned logit sum and the
-  palette histograms between frames, like the Python player.
-- **Frame exchange.** Two ring buffers live in a shared-memory file under `/dev/shm`. The feeder only crops and
-  queues a frame when the worker is idle, and always uses the newest capture, so stale frames are dropped and
-  the interface never waits for inference.
-- **Control channel.** Settings changes travel as JSON lines on the worker's stdin, and events come back as JSON
-  lines on its stdout. Changing weights or the compute device reloads the model.
+- **Inference.** An in-process thread runs the network and the post-network pipeline with ONNX Runtime.
+- **Frame exchange.** The feeder only crops and queues a frame when inference is idle, and always uses the
+  newest capture, so stale frames are dropped and the interface never waits for inference.
 - **Display.** The input and restored frames are uploaded as GPU textures. A WGSL shader composes every view and
   applies nearest or sharp-bilinear scaling.
-- **Output scaling.** The worker returns the restored frame on the working grid. The selected output resolution
-  is evaluated by the display shader with the same geometry and filters as `lazarus/upscale.py`, so no 4K canvas
-  crosses the process boundary. Snapshots and recordings compute the same scaled canvas on the CPU.
+- **Output scaling.** Inference returns the restored frame on the working grid. The selected output resolution
+  is evaluated by the display shader with the same geometry and filters as `lazarus/upscale.py`. Snapshots and
+  recordings compute the same scaled canvas on the CPU.
+
+## Rust inference engine
+
+- `weights/lazarus_v1.0.onnx` is the network exported in FP32 (opset 17), including the fixed preprocessing.
+  It takes one uint8 240x512 frame and returns the native-level logits and the native luma.
+- The aligned logit sum and the palette snap run as small ONNX graphs (`live/graphs/`) embedded in the binary,
+  so the logits stay on the GPU. Scene cuts, palette estimation, level grids and the optional post filter run on
+  the CPU.
+- ONNX Runtime uses the CUDA execution provider with TF32 disabled, and the CPU when CUDA is not available.
+- In live use the scene palette is estimated from the frames seen so far in the current scene, as in the Python
+  player.
+- Other `.pt` weights are exported once with `python -m lazarus.export_onnx` and cached in
+  `~/.cache/lazarus/onnx/`. An `.onnx` file can also be loaded directly.
+
+```bash
+python -m lazarus.export_onnx --weights weights/lazarus_v1.0.pt
+python -m lazarus.export_onnx --helpers live/graphs
+```
+
+### Agreement with PyTorch
+
+Compared with the PyTorch pipeline in full FP32 (no autocast, no TF32):
+
+| check | result |
+|---|---|
+| ONNX logits, 124 Super Mario World frames | mean abs diff 0.00027, max 0.19, 99.9993% identical argmax |
+| plain output (Super Mario World, Contra III, Donkey Kong Country) | 99.999% identical pixels |
+| palette, scene mode | 99.988% to 99.9996% identical pixels |
+| palette, window mode | 99.996% to 99.9996% identical pixels |
+| post filter, auto grid, live palette modes | 99.996% to 99.999% identical pixels |
+
+Exact-match, 8x8 tile and PSNR scores agree to within 0.001. The default Python pipeline uses FP16 autocast and
+TF32 convolutions, which on their own change about 0.5% to 0.8% of the per-frame argmax values relative to full
+FP32.
+
+### Python fallback
+
+Settings > Tools > Engine, or `--engine python`, switches to `lazarus/live_worker.py`. It exchanges frames
+through the same ring buffers in `/dev/shm` and JSON control lines on stdin and stdout.
 
 ## Build and run
 
 ~~~bash
 cd live
+LAZARUS_PYTHON=/path/to/python ./install_onnxruntime.sh
 cargo build --release
-LAZARUS_PYTHON=/path/to/python ./target/release/lazarus-live --capture
+./target/release/lazarus-live --capture
 ~~~
 
-`--python` or `LAZARUS_PYTHON` selects the interpreter for the worker (default `python3`). `--repo` or
-`LAZARUS_REPO` selects the repository when the binary is installed elsewhere. ffmpeg and ffprobe are needed for
-video files and recording.
+`install_onnxruntime.sh` downloads the ONNX Runtime GPU build (CUDA 13) to
+`~/.local/lib/lazarus-live/onnxruntime` and links the CUDA 13 and cuDNN 9 libraries from a Python environment
+that has the `nvidia-*` packages, or from folders given as arguments. `ORT_DYLIB_PATH` and
+`LAZARUS_CUDA_LIBS` override these locations.
+
+`--python` or `LAZARUS_PYTHON` selects the interpreter for the fallback worker and for exporting new weights
+(default `python3`). `--repo` or `LAZARUS_REPO` selects the repository when the binary is installed
+elsewhere. ffmpeg and ffprobe are needed for video files and recording.
 
 ~~~bash
 lazarus-live --capture /dev/video0 --mode "MJPG 1280x720@60"
 lazarus-live --capture clip.mp4 --simulate 1280x720 --output 1080p
 lazarus-live --capture grid.avi --grid-input
 lazarus-live clip.mp4 --autoplay --pipeline palette
+lazarus-live --engine python --capture
 lazarus-live --list-captures
 ~~~
+
+Settings are saved on exit to `~/.config/lazarus-live/settings.json` and restored on the next launch. Options
+given on the command line take precedence. `--no-config` neither loads nor saves them.
 
 ## Interface
 
@@ -62,7 +107,7 @@ default.
 |---|---|
 | Image | resolution, aspect, filter, placement; pipeline, scene mode, window, level grid, post filter, resampling; region |
 | Source | capture device and mode, start, stop, refresh, simulated capture; active area crop; playback speed, loop, frame stepping |
-| Tools | compute device, weights; snapshot and recording; performance statistics; shortcuts |
+| Tools | inference engine, compute device, weights; snapshot and recording; performance statistics; shortcuts |
 
 Views: Output, Side by side, Split (drag the divider), Difference and Capture crop.
 
@@ -91,18 +136,7 @@ at the selected resolution, together with the input, a side-by-side image and a 
 
 ~~~bash
 cd live && cargo test --release
-python -m pytest tests/test_live_worker.py
+python -m pytest tests/test_live_worker.py tests/test_export_onnx.py
 lazarus-live --capture clip.mp4 --bench --seconds 10
 lazarus-live --capture clip.mp4 --screenshot shot.png --seconds 4
 ~~~
-
-## Phase 2 plan
-
-The next phase removes the Python worker and runs the whole pipeline from Rust:
-
-1. Export the Lazarus network to ONNX and check its logits against PyTorch on reference frames.
-2. Run the network with ONNX Runtime through the `ort` crate, using the TensorRT or CUDA execution provider.
-3. Port the aligned logit sum, scene cut detection, palette estimation and snapping to Rust, or to GPU compute
-   shaders where it pays off.
-4. Replace the shared-memory worker with an in-process inference thread behind the same interface.
-5. Compare outputs and per-frame timings with the Python pipeline before switching the default.
