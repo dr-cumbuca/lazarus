@@ -11,6 +11,8 @@ captured frames (240x512 RGB), temporal order
               pixel the palette colour with the largest summed log-probability, and keep it only if every channel
               is within 1 native level of the plain argmax (threshold r=1); otherwise keep the plain argmax
   -> map level indices to 8-bit values and double every native pixel horizontally -> restored frame (240x512 RGB)
+  -> optional output scaling: native picture (rows 8..231, even columns) scaled to 720p, 1080p, 1440p or 2160p
+     and centred on a 16:9 canvas with black bars (default: off, the 240x512 frame is returned unchanged)
 ~~~
 
 ## Scene handling in the palette pipeline
@@ -21,3 +23,5 @@ captured frames (240x512 RGB), temporal order
   up to 3 frames by default. It is causal.
 
 The aligned logit sum is reset at the start of each detected scene.
+
+The output scaling stage is described in [output scaling](output_scaling.md).

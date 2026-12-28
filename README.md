@@ -1,4 +1,4 @@
-# Lazarus 1.0
+# Lazarus 1.1
 
 Lazarus restores retro video that was captured through a cheap composite AV-to-HDMI converter.
 It takes the degraded captured frames and returns frames that are closer to the original console output, on the
@@ -66,6 +66,47 @@ The output level grid can be chosen with --grid round|bits|auto (default round).
 
 An optional extra filter (--post-filter: native grid + bilateral smoothing outside edges + quantization) is
 available but off by default; see [docs/post_filter_ablation.md](docs/post_filter_ablation.md).
+
+### Output resolution
+
+An optional final stage scales the restored native picture to 720p, 1080p, 1440p (2K) or 2160p (4K). It works
+after both pipelines and is off by default: `--output native` returns the same 240x512 frames as before.
+
+~~~bash
+lazarus restore capture.mp4 restored_1080p.mp4 --pipeline plain --output 1080p
+lazarus restore input_frames/ output_720p/ --pipeline palette --output 720p --aspect 4:3
+lazarus restore input_frames/ output_4k/ --pipeline palette --output 2160p --aspect 8:7 --filter nearest
+lazarus restore capture.mp4 restored_1440p.mp4 --output 1440p --filter sharp-bilinear
+~~~
+
+~~~python
+from lazarus import LazarusRestorer, scale_output
+
+model = LazarusRestorer(pipeline="palette", output="1080p")   # aspect 4:3, sharp-bilinear by default
+frames_1080p = model.restore_frames(frames)                    # each frame is 1080x1920 RGB
+
+native = LazarusRestorer(pipeline="plain").restore_frames(frames)
+frame_4k = scale_output(native[0], output="2160p", aspect="8:7", filter="nearest")
+~~~
+
+- `--output native|720p|1080p|1440p|2160p` (default `native`).
+- `--aspect 4:3|8:7` (default `4:3`). `8:7` keeps square pixels.
+- `--filter nearest|sharp-bilinear` (default `sharp-bilinear`): sharp-bilinear upscales by the largest integer
+  factor with nearest neighbour and then applies bilinear resampling only for the remaining non-integer factor.
+
+The picture is scaled vertically by the largest integer factor that fits the target height and centred on a 16:9
+canvas of the exact target size, with black bars around it:
+
+| output | canvas | vertical scale | picture, aspect 4:3 | picture, aspect 8:7 |
+|---|---|---|---|---|
+| 720p | 1280x720 | 3x | 896x672 | 768x672 |
+| 1080p | 1920x1080 | 4x | 1195x896 | 1024x896 |
+| 1440p | 2560x1440 | 6x | 1792x1344 | 1536x1344 |
+| 2160p | 3840x2160 | 9x | 2688x2016 | 2304x2016 |
+
+On an RTX 3060 the scaling stage adds only a few milliseconds per frame on the GPU (about 2-3 ms at 1080p and
+4-10 ms at 2160p); the full plain pipeline takes about 54 ms per frame at native resolution, 59-62 ms at 1080p
+and 72-77 ms at 2160p. Timings: [output scaling](docs/output_scaling.md).
 
 ## Results
 
@@ -179,7 +220,8 @@ This is an initial experiment. The model can still be optimized, for example wit
 to run on smaller hardware such as FPGAs.
 
 More details: [pipeline](docs/pipeline.md), [architecture](docs/architecture.md), [evaluation](docs/evaluation.md),
-[limitations](docs/limitations.md), [optional filter ablation](docs/post_filter_ablation.md).
+[limitations](docs/limitations.md), [optional filter ablation](docs/post_filter_ablation.md),
+[output scaling](docs/output_scaling.md).
 
 ## Credits
 
