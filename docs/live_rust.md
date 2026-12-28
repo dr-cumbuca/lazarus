@@ -38,6 +38,9 @@ UI thread (egui + wgpu)          ->  texture upload and GPU composition
 - ONNX Runtime uses the CUDA execution provider with TF32 disabled, and the CPU when CUDA is not available.
 - In live use the scene palette is estimated from the frames seen so far in the current scene, as in the Python
   player.
+- **Models.** Settings > Image > Model (also in Tools) chooses between Lazarus v1.0 (`weights/lazarus_v1.0.onnx`)
+  and v19 base (full) (`weights/v19_base_full.onnx`). Applying a new model reloads the ONNX session, and the
+  choice is saved.
 - Other `.pt` weights are exported once with `python -m lazarus.export_onnx` and cached in
   `~/.cache/lazarus/onnx/`. An `.onnx` file can also be loaded directly.
 
@@ -103,11 +106,15 @@ The window shows the picture and one bar along the bottom with Open, Play or Pau
 bar, the view, Settings and Fullscreen. All other options are in a settings panel on the right, closed by
 default.
 
+Changes in the settings panel are staged. Apply sends the full settings to the engine and saves
+`settings.json`; Revert discards them. Buttons that run an action, such as Start capture, Snapshot and Record,
+still act at once.
+
 | tab | contents |
 |---|---|
-| Image | resolution, aspect, filter, placement; pipeline, scene mode, window, level grid, post filter, resampling; region |
+| Image | resolution, aspect, filter, placement; model, pipeline, scene mode, window, level grid, post filter, resampling; region |
 | Source | capture device and mode, start, stop, refresh, simulated capture; active area crop; playback speed, loop, frame stepping |
-| Tools | inference engine, compute device, weights; snapshot and recording; performance statistics; shortcuts |
+| Tools | inference engine, compute device, model; snapshot and recording; performance statistics; shortcuts |
 
 Views: Output, Side by side, Split (drag the divider), Difference, Capture crop and Original.
 

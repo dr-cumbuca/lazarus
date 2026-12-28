@@ -79,6 +79,62 @@ enum Job {
     Weights(PathBuf),
 }
 
+/// Values edited in the settings panel. They take effect only when Apply is pressed.
+#[derive(Clone, PartialEq)]
+struct Draft {
+    settings: Settings,
+    engine: EngineKind,
+    fit: Fit,
+    resample: bool,
+    region: Option<[f32; 4]>,
+    region_on: bool,
+    crop: Crop,
+    speed: f64,
+    looping: bool,
+    overlay: bool,
+}
+
+impl Draft {
+    /// Follows changes made outside the panel for every value the user has not edited.
+    fn follow(&mut self, base: &Draft, now: &Draft) {
+        macro_rules! f {
+            ($($p:ident).+) => {
+                if self.$($p).+ == base.$($p).+ {
+                    self.$($p).+ = now.$($p).+.clone();
+                }
+            };
+        }
+        f!(settings.pipeline);
+        f!(settings.scene_mode);
+        f!(settings.window);
+        f!(settings.grid);
+        f!(settings.post_filter);
+        f!(settings.weights);
+        f!(settings.device);
+        f!(settings.output);
+        f!(settings.aspect);
+        f!(settings.filter);
+        f!(settings.region);
+        f!(engine);
+        f!(fit);
+        f!(resample);
+        f!(region);
+        f!(region_on);
+        f!(crop);
+        f!(speed);
+        f!(looping);
+        f!(overlay);
+    }
+}
+
+fn model_label(p: &Path) -> String {
+    match p.file_stem().and_then(|s| s.to_str()) {
+        Some("lazarus_v1.0") => "Lazarus v1.0".into(),
+        Some("v19_base_full") => "v19 base (full)".into(),
+        _ => file_name(p),
+    }
+}
+
 enum Input {
     None,
     Live(Stream),
@@ -95,6 +151,8 @@ pub struct LiveApp {
     wake: Arc<dyn Fn() + Send + Sync>,
     settings: Settings,
     sent: Settings,
+    draft: Draft,
+    draft_base: Draft,
     ready: bool,
     dead: bool,
     status: String,
@@ -127,7 +185,6 @@ pub struct LiveApp {
     cap_idx: usize,
     cap_mode: String,
     crop: Crop,
-    crop_edit: Crop,
     stats: Stats,
     last_ui: Option<Instant>,
     notice: Option<(String, bool, Instant)>,
@@ -231,14 +288,39 @@ impl LiveApp {
             .as_ref()
             .map(|c| [c[0], c[1], c[2], c[3]])
             .unwrap_or_else(|| crop::default_crop(1280, 720));
+        let resample0 = saved.resample.unwrap_or(true);
         let mut app = LiveApp {
             repo,
             python,
             worker,
-            resample: saved.resample.unwrap_or(true),
+            resample: resample0,
             saved,
             win_size: None,
             wake,
+            draft: Draft {
+                settings: settings.clone(),
+                engine: args.engine,
+                fit: args.fit,
+                resample: resample0,
+                region,
+                region_on: true,
+                crop,
+                speed: 1.0,
+                looping: false,
+                overlay: args.stats,
+            },
+            draft_base: Draft {
+                settings: settings.clone(),
+                engine: args.engine,
+                fit: args.fit,
+                resample: resample0,
+                region,
+                region_on: true,
+                crop,
+                speed: 1.0,
+                looping: false,
+                overlay: args.stats,
+            },
             sent: settings.clone(),
             settings,
             ready: false,
@@ -270,7 +352,6 @@ impl LiveApp {
             cap_idx: 0,
             cap_mode: String::new(),
             crop,
-            crop_edit: crop,
             stats: Stats::default(),
             last_ui: None,
             notice: None,
@@ -497,7 +578,6 @@ impl LiveApp {
                     s.set_crop(crop::grid_crop(s.mode.width, s.mode.height));
                 }
                 self.crop = s.crop();
-                self.crop_edit = self.crop;
                 self.stats = Stats::default();
                 self.frame = None;
                 self.input = Input::Live(s);
@@ -706,7 +786,8 @@ impl LiveApp {
                     if !self.weights.contains(&p) {
                         self.weights.push(p.clone());
                     }
-                    self.settings.weights = Some(p.display().to_string());
+                    self.draft.settings.weights = Some(p.display().to_string());
+                    self.drawer = true;
                 }
             }
         }
@@ -887,15 +968,57 @@ impl LiveApp {
         })
     }
 
-    fn sync_settings(&mut self) {
-        self.settings.region = if self.region_on { self.region } else { None };
-        if let Some(f) = &self.frame {
-            self.frame = Some(self.restamp(f));
+    fn applied(&self) -> Draft {
+        Draft {
+            settings: self.settings.clone(),
+            engine: self.worker.kind,
+            fit: self.fit,
+            resample: self.resample,
+            region: self.region,
+            region_on: self.region_on,
+            crop: self.crop,
+            speed: self.speed,
+            looping: self.looping,
+            overlay: self.overlay,
         }
-        if self.settings != self.sent {
-            if self.settings.weights != self.sent.weights
-                || self.settings.device != self.sent.device
-            {
+    }
+
+    fn follow_applied(&mut self) {
+        let now = self.applied();
+        if now != self.draft_base {
+            self.draft.follow(&self.draft_base, &now);
+            self.draft_base = now;
+        }
+    }
+
+    fn apply_draft(&mut self) {
+        let d = self.draft.clone();
+        if d.crop != self.crop && !crop::valid_crop(&d.crop) {
+            return self.notify("Crop must be at least 16 pixels wide and high", true);
+        }
+        let reload = d.settings.weights != self.settings.weights
+            || d.settings.device != self.settings.device;
+        self.settings = d.settings;
+        self.fit = d.fit;
+        self.resample = d.resample;
+        self.region = d.region;
+        self.region_on = d.region_on;
+        self.settings.region = if self.region_on { self.region } else { None };
+        self.overlay = d.overlay;
+        self.speed = d.speed;
+        self.looping = d.looping;
+        if d.crop != self.crop {
+            self.apply_crop(d.crop);
+        }
+        if let Input::Media(m) = &self.input {
+            let mut c = m.ctl.lock().unwrap();
+            c.speed = self.speed;
+            c.looping = self.looping;
+        }
+        if d.engine != self.worker.kind {
+            self.switch_engine(d.engine);
+        } else {
+            if reload {
                 self.status = "Loading model...".into();
                 self.stats = Stats::default();
                 if let Input::Media(m) = &self.input {
@@ -906,6 +1029,23 @@ impl LiveApp {
             }
             self.sent = self.settings.clone();
             self.worker.configure(&self.settings);
+        }
+        self.save_config();
+        self.draft = self.applied();
+        self.draft_base = self.draft.clone();
+        self.notify("Settings applied", false);
+    }
+
+    fn revert_draft(&mut self) {
+        self.draft = self.applied();
+        self.draft_base = self.draft.clone();
+        self.selecting = false;
+    }
+
+    fn sync_settings(&mut self) {
+        self.follow_applied();
+        if let Some(f) = &self.frame {
+            self.frame = Some(self.restamp(f));
         }
     }
 
@@ -1489,8 +1629,8 @@ impl LiveApp {
             painter.circle_filled(a.lerp(b, 0.5), 6.0, WARN);
         }
         if !self.fullscreen {
-            if let Some(r) = self.region {
-                let c = if self.region_on {
+            if let Some(r) = self.draft.region {
+                let c = if self.draft.region_on {
                     WARN
                 } else {
                     Color32::from_gray(130)
@@ -1721,7 +1861,9 @@ impl LiveApp {
                         layout::screen_to_grid(a.0, a.1, p),
                         layout::screen_to_grid(b.0, b.1, p),
                     ) {
-                        self.region = Some(r);
+                        self.draft.region = Some(r);
+                        self.drawer = true;
+                        self.tab = Tab::Image;
                     }
                 }
             }
@@ -1758,6 +1900,38 @@ impl LiveApp {
             }
         });
         ui.add_space(6.0);
+        let dirty = self.draft != self.applied();
+        ui.columns(2, |c| {
+            let apply = if dirty {
+                primary("Apply")
+            } else {
+                egui::Button::new("Apply")
+            };
+            if wide(&mut c[0], apply)
+                .on_hover_text("Send every setting to the engine and save them")
+                .clicked()
+            {
+                self.apply_draft();
+            }
+            c[1].add_enabled_ui(dirty, |ui| {
+                if wide(ui, egui::Button::new("Revert"))
+                    .on_hover_text("Discard the changes that were not applied")
+                    .clicked()
+                {
+                    self.revert_draft();
+                }
+            });
+        });
+        if dirty {
+            ui.label(
+                RichText::new("Unapplied changes. Press Apply to use them.")
+                    .color(WARN)
+                    .size(13.0),
+            );
+        } else {
+            muted(ui, "Changes take effect when you press Apply.");
+        }
+        ui.add_space(6.0);
         egui::ScrollArea::vertical()
             .id_salt(self.tab as u8)
             .auto_shrink([false, false])
@@ -1774,30 +1948,30 @@ impl LiveApp {
     fn tab_image(&mut self, ui: &mut Ui) {
         section(ui, "Output");
         let outs: Vec<(&str, &str)> = OUTPUTS.iter().map(|o| (*o, output_label(o))).collect();
-        choice(ui, "Resolution", &mut self.settings.output, &outs);
+        choice(ui, "Resolution", &mut self.draft.settings.output, &outs);
         choice(
             ui,
             "Aspect",
-            &mut self.settings.aspect,
+            &mut self.draft.settings.aspect,
             &ASPECTS.map(|a| (a, a)),
         );
         choice(
             ui,
             "Filter",
-            &mut self.settings.filter,
+            &mut self.draft.settings.filter,
             &[(FILTERS[0], "Nearest"), (FILTERS[1], "Sharp bilinear")],
         );
         row(ui, "Placement", |ui| {
             egui::ComboBox::from_id_salt("fit")
-                .selected_text(self.fit.label())
+                .selected_text(self.draft.fit.label())
                 .width(FIELD_W)
                 .show_ui(ui, |ui| {
                     for f in Fit::ALL {
-                        ui.selectable_value(&mut self.fit, f, f.label());
+                        ui.selectable_value(&mut self.draft.fit, f, f.label());
                     }
                 });
         });
-        match layout::output_geometry(&self.settings.output, &self.settings.aspect) {
+        match layout::output_geometry(&self.draft.settings.output, &self.draft.settings.aspect) {
             Some(g) => muted(
                 ui,
                 format!(
@@ -1812,24 +1986,25 @@ impl LiveApp {
         }
         divider(ui);
         section(ui, "Restoration");
+        self.model_choice(ui, "model_image");
         choice(
             ui,
             "Pipeline",
-            &mut self.settings.pipeline,
+            &mut self.draft.settings.pipeline,
             &[("plain", "Plain"), ("palette", "Palette")],
         );
-        let pal = self.settings.pipeline == "palette";
+        let pal = self.draft.settings.pipeline == "palette";
         ui.add_enabled_ui(pal, |ui| {
             choice(
                 ui,
                 "Scene mode",
-                &mut self.settings.scene_mode,
+                &mut self.draft.settings.scene_mode,
                 &[("scene", "Scene"), ("window", "Window")],
             );
-            ui.add_enabled_ui(self.settings.scene_mode == "window", |ui| {
+            ui.add_enabled_ui(self.draft.settings.scene_mode == "window", |ui| {
                 row(ui, "Window", |ui| {
                     ui.add(
-                        egui::DragValue::new(&mut self.settings.window)
+                        egui::DragValue::new(&mut self.draft.settings.window)
                             .range(1..=64)
                             .suffix(" frames"),
                     )
@@ -1839,18 +2014,21 @@ impl LiveApp {
         choice(
             ui,
             "Level grid",
-            &mut self.settings.grid,
+            &mut self.draft.settings.grid,
             &[("round", "Round"), ("bits", "Bits"), ("auto", "Auto")],
         );
-        ui.checkbox(&mut self.settings.post_filter, "Post filter");
-        ui.checkbox(&mut self.resample, "Resample other video sizes to 512x240");
+        ui.checkbox(&mut self.draft.settings.post_filter, "Post filter");
+        ui.checkbox(
+            &mut self.draft.resample,
+            "Resample other video sizes to 512x240",
+        );
         divider(ui);
         section(ui, "Region");
         muted(
             ui,
             "Press Select and drag over the picture, or drag on the input panel in Side by side.",
         );
-        ui.checkbox(&mut self.region_on, "Apply only inside the region");
+        ui.checkbox(&mut self.draft.region_on, "Apply only inside the region");
         ui.horizontal(|ui| {
             let b = if self.selecting {
                 primary("Cancel")
@@ -1864,13 +2042,13 @@ impl LiveApp {
                 }
             }
             if ui
-                .add_enabled(self.region.is_some(), egui::Button::new("Clear"))
+                .add_enabled(self.draft.region.is_some(), egui::Button::new("Clear"))
                 .clicked()
             {
-                self.region = None;
+                self.draft.region = None;
             }
         });
-        match self.region {
+        match self.draft.region {
             Some(r) => {
                 let (x0, x1) = ((r[0] * 256.0) as i32, (r[2] * 256.0).ceil() as i32);
                 let (y0, y1) = ((r[1] * 240.0) as i32, (r[3] * 240.0).round() as i32);
@@ -1955,7 +2133,6 @@ impl LiveApp {
         }
         divider(ui);
         section(ui, "Active area crop");
-        let mut changed = false;
         egui::Grid::new("crop")
             .num_columns(2)
             .spacing([12.0, 6.0])
@@ -1968,28 +2145,19 @@ impl LiveApp {
                                     .color(MUTED)
                                     .size(13.0),
                             );
-                            changed |= ui
-                                .add_sized(
-                                    [140.0, 28.0],
-                                    egui::DragValue::new(&mut self.crop_edit[i])
-                                        .speed(0.5)
-                                        .range(-400.0..=4000.0)
-                                        .fixed_decimals(2),
-                                )
-                                .changed();
+                            ui.add_sized(
+                                [140.0, 28.0],
+                                egui::DragValue::new(&mut self.draft.crop[i])
+                                    .speed(0.5)
+                                    .range(-400.0..=4000.0)
+                                    .fixed_decimals(2),
+                            );
                         });
                     }
                     ui.end_row();
                 }
             });
-        if changed {
-            if crop::valid_crop(&self.crop_edit) {
-                self.apply_crop(self.crop_edit);
-            } else {
-                self.notify("Crop must be at least 16 pixels wide and high", true);
-            }
-        }
-        let (ax, ay) = crop::geometry(&self.crop);
+        let (ax, ay) = crop::geometry(&self.draft.crop);
         muted(
             ui,
             format!("One native pixel = {ax:.3} x {ay:.3} capture pixels"),
@@ -2000,14 +2168,14 @@ impl LiveApp {
         };
         ui.horizontal(|ui| {
             if ui.button("Calibrated default").clicked() {
-                self.apply_crop(crop::default_crop(w, h));
+                self.draft.crop = crop::default_crop(w, h);
             }
             if ui
                 .button("Working grid")
                 .on_hover_text("Use the whole frame as the 512x240 working grid")
                 .clicked()
             {
-                self.apply_crop(crop::grid_crop(w, h));
+                self.draft.crop = crop::grid_crop(w, h);
             }
         });
         if matches!(self.input, Input::Live(_)) && ui.button("Show crop on capture").clicked() {
@@ -2019,15 +2187,15 @@ impl LiveApp {
         ui.add_enabled_ui(media, |ui| {
             row(ui, "Speed", |ui| {
                 egui::ComboBox::from_id_salt("speed")
-                    .selected_text(format!("{}x", self.speed))
+                    .selected_text(format!("{}x", self.draft.speed))
                     .width(FIELD_W)
                     .show_ui(ui, |ui| {
                         for s in [0.25, 0.5, 1.0, 2.0, 4.0] {
-                            ui.selectable_value(&mut self.speed, s, format!("{s}x"));
+                            ui.selectable_value(&mut self.draft.speed, s, format!("{s}x"));
                         }
                     });
             });
-            ui.checkbox(&mut self.looping, "Loop video");
+            ui.checkbox(&mut self.draft.looping, "Loop video");
             ui.horizontal(|ui| {
                 if ui.button("Previous frame").clicked() {
                     self.step(-1);
@@ -2037,26 +2205,44 @@ impl LiveApp {
                 }
             });
         });
-        if let Input::Media(m) = &self.input {
-            let mut c = m.ctl.lock().unwrap();
-            c.speed = self.speed;
-            c.looping = self.looping;
-        } else {
+        if !media {
             muted(ui, "Available when a video file or folder is open.");
         }
     }
 
     fn apply_crop(&mut self, c: Crop) {
         self.crop = c;
-        self.crop_edit = c;
         if let Input::Live(s) = &self.input {
             s.set_crop(c);
         }
     }
 
+    fn model_choice(&mut self, ui: &mut Ui, id: &str) {
+        let mut w = self.draft.settings.weights.clone().unwrap_or_default();
+        let shown = if w.is_empty() {
+            "Loading...".into()
+        } else {
+            model_label(Path::new(&w))
+        };
+        row(ui, "Model", |ui| {
+            egui::ComboBox::from_id_salt(id)
+                .selected_text(shown)
+                .width(FIELD_W)
+                .truncate()
+                .show_ui(ui, |ui| {
+                    for p in &self.weights {
+                        ui.selectable_value(&mut w, p.display().to_string(), model_label(p));
+                    }
+                });
+        });
+        if !w.is_empty() && self.draft.settings.weights.as_deref() != Some(&w) {
+            self.draft.settings.weights = Some(w);
+        }
+    }
+
     fn tab_tools(&mut self, ui: &mut Ui) {
         section(ui, "Model");
-        let mut kind = self.worker.kind;
+        let kind = &mut self.draft.engine;
         row(ui, "Engine", |ui| {
             egui::ComboBox::from_id_salt("engine")
                 .selected_text(kind.label())
@@ -2064,12 +2250,11 @@ impl LiveApp {
                 .truncate()
                 .show_ui(ui, |ui| {
                     for k in [EngineKind::Rust, EngineKind::Python] {
-                        ui.selectable_value(&mut kind, k, k.label());
+                        ui.selectable_value(kind, k, k.label());
                     }
                 });
         });
-        self.switch_engine(kind);
-        let mut dev = self.settings.device.clone().unwrap_or_default();
+        let mut dev = self.draft.settings.device.clone().unwrap_or_default();
         let shown = self
             .devices
             .iter()
@@ -2087,29 +2272,10 @@ impl LiveApp {
                     }
                 });
         });
-        if !dev.is_empty() && self.settings.device.as_deref() != Some(&dev) {
-            self.settings.device = Some(dev);
+        if !dev.is_empty() && self.draft.settings.device.as_deref() != Some(&dev) {
+            self.draft.settings.device = Some(dev);
         }
-        let mut w = self.settings.weights.clone().unwrap_or_default();
-        let shown = if w.is_empty() {
-            "Loading...".into()
-        } else {
-            file_name(Path::new(&w))
-        };
-        row(ui, "Weights", |ui| {
-            egui::ComboBox::from_id_salt("weights")
-                .selected_text(shown)
-                .width(FIELD_W)
-                .truncate()
-                .show_ui(ui, |ui| {
-                    for p in &self.weights {
-                        ui.selectable_value(&mut w, p.display().to_string(), file_name(p));
-                    }
-                });
-        });
-        if !w.is_empty() && self.settings.weights.as_deref() != Some(&w) {
-            self.settings.weights = Some(w);
-        }
+        self.model_choice(ui, "model_tools");
         if wide(ui, egui::Button::new("Load other weights...")).clicked() {
             self.dialog("weights");
         }
@@ -2148,7 +2314,10 @@ impl LiveApp {
         muted(ui, format!("Saved to {dir}"));
         divider(ui);
         section(ui, "Performance");
-        ui.checkbox(&mut self.overlay, "Show statistics over the picture (I)");
+        ui.checkbox(
+            &mut self.draft.overlay,
+            "Show statistics over the picture (I)",
+        );
         egui::Grid::new("stats")
             .num_columns(2)
             .spacing([12.0, 4.0])
